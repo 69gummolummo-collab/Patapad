@@ -21,38 +21,395 @@ jobs:
           distribution: zulu
           java-version: '17'
 
-      - name: Get PPSSPP source
+      - name: Write patch files
         run: |
-          REF="${{ github.event.inputs.ppsspp_ref }}"
-          REF="${REF:-v1.17.1}"
-          git clone --branch "$REF" --depth 1 --recurse-submodules --shallow-submodules https://github.com/hrydgard/ppsspp.git ppsspp
+          mkdir -p patch overlay
+          cat > patch/apply_patch.py <<'PADEOF'
+          #!/usr/bin/env python3
+          """Patches a PPSSPP checkout: adds the Patapon bottom-screen pad and the saved-ISO launcher."""
+          import pathlib, re, shutil, sys
 
-      - name: Apply Patapon Pad patch
-        run: python3 patch/apply_patch.py ppsspp overlay
+          root = pathlib.Path(sys.argv[1])
+          overlay = pathlib.Path(sys.argv[2])
+          src = root / "android/src/org/ppsspp/ppsspp"
 
-      - name: Accept Android SDK licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          def die(msg):
+              print("PATCH FAILED: " + msg)
+              sys.exit(1)
 
-      - name: Build APK
-        run: |
-          cd ppsspp
-          if [ -f android/gradlew ]; then cd android; fi
-          chmod +x gradlew
-          ./gradlew assembleNormalOptimized --stacktrace || ./gradlew assembleOptimized --stacktrace
+          if not src.is_dir():
+              die("android/src/org/ppsspp/ppsspp not found. This PPSSPP version has a different layout.")
 
-      - name: Align and sign APK
-        run: |
-          find ppsspp -name "*.apk"
-          APK=$(find ppsspp -name "*.apk" -path "*ptimized*" | head -n1)
-          if [ -z "$APK" ]; then APK=$(find ppsspp -name "*.apk" | head -n1); fi
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
-          keytool -genkeypair -keystore debug.jks -storepass android -keypass android -alias key \
-            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=PataPad"
-          "$BT/zipalign" -f -p 4 "$APK" aligned.apk
-          "$BT/apksigner" sign --ks debug.jks --ks-pass pass:android --key-pass pass:android \
-            --out PataPad.apk aligned.apk
+          for f in overlay.glob("*.java"):
+              shutil.copy(f, src / f.name)
+              print("copied", f.name)
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PataPad-apk
-          path: PataPad.apk
+          # Manifest: our launcher becomes the only app icon.
+          mf = root / "android/AndroidManifest.xml"
+          t = mf.read_text()
+          t = re.sub(r'<category\s+android:name="android\.intent\.category\.LAUNCHER"\s*/>', "", t)
+          boot = '''
+              <activity android:name="org.ppsspp.ppsspp.BootActivity" android:label="Patapon" android:exported="true"
+                  android:theme="@android:style/Theme.Translucent.NoTitleBar">
+                  <intent-filter>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent-filter>
+              </activity>
+          '''
+          if "</application>" not in t:
+              die("</application> not found in AndroidManifest.xml")
+          mf.write_text(t.replace("</application>", boot + "</application>", 1))
+
+          # Hooks in NativeActivity: show/hide the pad and watch hardware drum buttons.
+          na = src / "NativeActivity.java"
+          s = na.read_text()
+          s, n1 = re.subn(r'(void onResume\(\)\s*\{\s*super\.onResume\(\);)',
+                          r'\1\n\t\torg.ppsspp.ppsspp.PadPresenter.show(this);', s, count=1)
+          s, n2 = re.subn(r'(void onPause\(\)\s*\{\s*super\.onPause\(\);)',
+                          r'\1\n\t\torg.ppsspp.ppsspp.PadPresenter.hide();', s, count=1)
+          if n1 == 0 or n2 == 0:
+              die("onResume/onPause not found in NativeActivity.java")
+          s, n3 = re.subn(r'(public boolean dispatchKeyEvent\(KeyEvent (\w+)\)\s*\{)',
+                          r'\1\n\t\torg.ppsspp.ppsspp.PadPresenter.onHardwareKey(\2);', s, count=1)
+          if n3 == 0:
+              print("WARNING: dispatchKeyEvent not found. Hardware drum buttons will not pop up on the pad.")
+          na.write_text(s)
+          print("patch OK")
+          PADEOF
+          cat > overlay/BootActivity.java <<'PADEOF'
+          package org.ppsspp.ppsspp;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import java.io.InputStream;
+
+          /** App icon entry point. Asks for your Patapon ISO once, then boots straight into it every time. */
+          public class BootActivity extends Activity {
+              static final int REQ = 42;
+              static final String PREFS = "patapad", KEY = "iso";
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  String s = getSharedPreferences(PREFS, 0).getString(KEY, null);
+                  if (s != null && canRead(Uri.parse(s))) launch(Uri.parse(s)); else pick();
+              }
+
+              boolean canRead(Uri u) {
+                  try {
+                      InputStream i = getContentResolver().openInputStream(u);
+                      if (i == null) return false;
+                      i.close();
+                      return true;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              void pick() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                  startActivityForResult(i, REQ);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent d) {
+                  if (req == REQ && res == RESULT_OK && d != null && d.getData() != null) {
+                      Uri u = d.getData();
+                      try { getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception e) { }
+                      getSharedPreferences(PREFS, 0).edit().putString(KEY, u.toString()).apply();
+                      launch(u);
+                  } else {
+                      finish();
+                  }
+              }
+
+              void launch(Uri u) {
+                  IsoAssets.scanAsync(getApplicationContext(), u);
+                  Intent i = new Intent(this, PpssppActivity.class);
+                  i.setAction(Intent.ACTION_VIEW);
+                  i.setData(u);
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  startActivity(i);
+                  finish();
+              }
+          }
+          PADEOF
+          cat > overlay/IsoAssets.java <<'PADEOF'
+          package org.ppsspp.ppsspp;
+
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.MediaStore;
+          import android.util.Log;
+          import org.json.JSONObject;
+          import java.io.*;
+          import java.nio.ByteBuffer;
+          import java.nio.channels.FileChannel;
+          import java.util.*;
+
+          /**
+           * Reads YOUR copy of the game on the device. Nothing is bundled or uploaded.
+           * 1. Lists every file in the ISO and carves out any plain PNG images (report saved to Downloads).
+           * 2. Loads images and a font named in files/asset_map.json, if present, for the pad to use.
+           * Roles: pad_pata pad_pon pad_don pad_chaka (quadrant art), pop_pata pop_pon pop_don pop_chaka (tap pop-ups), font.
+           */
+          public class IsoAssets {
+              static final String TAG = "PataPad";
+              static final Map<String, Bitmap> bmp = new HashMap<String, Bitmap>();
+              static volatile Typeface font;
+
+              static void scanAsync(final Context c, final Uri u) {
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try { scan(c, u); load(c); } catch (Throwable t) { Log.w(TAG, "scan failed", t); }
+                      }
+                  }).start();
+              }
+
+              static synchronized void load(Context c) {
+                  bmp.clear();
+                  font = null;
+                  File dir = c.getFilesDir(), m = new File(dir, "asset_map.json");
+                  if (!m.exists()) return;
+                  try {
+                      JSONObject j = new JSONObject(new String(readAll(m), "UTF-8"));
+                      Iterator<String> it = j.keys();
+                      while (it.hasNext()) {
+                          String k = it.next();
+                          File f = new File(dir, j.getString(k));
+                          if (k.equals("font")) font = Typeface.createFromFile(f);
+                          else {
+                              Bitmap b = BitmapFactory.decodeFile(f.getPath());
+                              if (b != null) bmp.put(k, b);
+                          }
+                      }
+                  } catch (Throwable t) { Log.w(TAG, "asset map failed", t); }
+              }
+
+              static void scan(Context c, Uri u) throws Exception {
+                  File done = new File(c.getFilesDir(), "scan.done");
+                  if (done.exists() && new String(readAll(done), "UTF-8").equals(u.toString())) return;
+                  ParcelFileDescriptor pfd = c.getContentResolver().openFileDescriptor(u, "r");
+                  if (pfd == null) return;
+                  FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+                  FileChannel ch = fis.getChannel();
+                  StringBuilder log = new StringBuilder();
+                  File pngDir = new File(c.getFilesDir(), "png");
+                  pngDir.mkdirs();
+                  int saved = 0;
+                  try {
+                      byte[] pvd = rd(ch, 0x8000, 2048);
+                      if (!(pvd[1] == 'C' && pvd[2] == 'D' && pvd[3] == '0' && pvd[4] == '0' && pvd[5] == '1')) {
+                          log.append("Not a plain ISO9660 image. CSO and PBP files are not scanned yet.\n");
+                      } else {
+                          List<Object[]> files = new ArrayList<Object[]>();
+                          walk(ch, le32(pvd, 158), le32(pvd, 166), "", files, 0);
+                          log.append("files: ").append(files.size()).append("\npath  size  first16bytes  gimHits  pngsSaved\n");
+                          for (Object[] f : files) {
+                              String name = (String) f[0];
+                              long lba = (Long) f[1], size = (Long) f[2], base = lba * 2048;
+                              byte[] head = rd(ch, base, (int) Math.min(16, size));
+                              int gim = 0, pngs = 0;
+                              long off = 0;
+                              while (size >= 8) {
+                                  int n = (int) Math.min(1 << 20, size - off);
+                                  byte[] b = rd(ch, base + off, n);
+                                  for (int i = 0; i + 8 <= n; i++) {
+                                      if (b[i] == (byte) 0x89 && b[i + 1] == 0x50 && b[i + 2] == 0x4E && b[i + 3] == 0x47
+                                              && b[i + 4] == 0x0D && b[i + 5] == 0x0A && b[i + 6] == 0x1A && b[i + 7] == 0x0A) {
+                                          if (saved < 400) {
+                                              File out = new File(pngDir, name.replace('/', '_') + "_" + Long.toHexString(off + i) + ".png");
+                                              if (carve(ch, base + off + i, out)) { saved++; pngs++; }
+                                          }
+                                      } else if (b[i] == 'M' && b[i + 1] == 'I' && b[i + 2] == 'G' && b[i + 3] == '.') gim++;
+                                  }
+                                  if (off + n >= size) break;
+                                  off += n - 7;
+                              }
+                              log.append(name).append("  ").append(size).append("  ").append(hex(head))
+                                 .append("  ").append(gim).append("  ").append(pngs).append('\n');
+                          }
+                      }
+                  } finally {
+                      fis.close();
+                      pfd.close();
+                  }
+                  log.append("pngs carved in total: ").append(saved).append('\n');
+                  report(c, log.toString());
+                  FileOutputStream o = new FileOutputStream(done);
+                  o.write(u.toString().getBytes("UTF-8"));
+                  o.close();
+              }
+
+              static void walk(FileChannel ch, long lba, long len, String path, List<Object[]> out, int depth) throws IOException {
+                  if (depth > 12 || len <= 0 || len > 8000000L) return;
+                  byte[] d = rd(ch, lba * 2048, (int) len);
+                  int p = 0;
+                  while (p < len) {
+                      int rl = d[p] & 0xff;
+                      if (rl == 0) { p = (p / 2048 + 1) * 2048; continue; }
+                      int nl = d[p + 32] & 0xff, fl = d[p + 25];
+                      long el = le32(d, p + 2), sz = le32(d, p + 10);
+                      if (!(nl == 1 && (d[p + 33] == 0 || d[p + 33] == 1))) {
+                          String name = new String(d, p + 33, nl, "ISO-8859-1");
+                          int sc = name.indexOf(';');
+                          if (sc >= 0) name = name.substring(0, sc);
+                          if ((fl & 2) != 0) walk(ch, el, sz, path + name + "/", out, depth + 1);
+                          else out.add(new Object[]{path + name, el, sz});
+                      }
+                      p += rl;
+                  }
+              }
+
+              static boolean carve(FileChannel ch, long abs, File out) throws IOException {
+                  byte[] h = rd(ch, abs + 8, 8);
+                  if (!(h[4] == 'I' && h[5] == 'H' && h[6] == 'D' && h[7] == 'R')) return false;
+                  long p = abs + 8;
+                  for (int g = 0; g < 2048; g++) {
+                      byte[] hh = rd(ch, p, 8);
+                      long len = ((hh[0] & 0xffL) << 24) | ((hh[1] & 0xffL) << 16) | ((hh[2] & 0xffL) << 8) | (hh[3] & 0xffL);
+                      boolean iend = hh[4] == 'I' && hh[5] == 'E' && hh[6] == 'N' && hh[7] == 'D';
+                      p += 12 + len;
+                      if (p - abs > (16 << 20)) return false;
+                      if (iend) {
+                          byte[] data = rd(ch, abs, (int) (p - abs));
+                          FileOutputStream o = new FileOutputStream(out);
+                          o.write(data);
+                          o.close();
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              static void report(Context c, String text) {
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, "patapon_pad_scan.txt");
+                          v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/");
+                          Uri o = c.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                          if (o != null) {
+                              OutputStream os = c.getContentResolver().openOutputStream(o);
+                              os.write(text.getBytes("UTF-8"));
+                              os.close();
+                              return;
+                          }
+                      }
+                  } catch (Throwable t) { Log.w(TAG, "report failed", t); }
+                  try {
+                      FileOutputStream os = new FileOutputStream(new File(c.getFilesDir(), "patapon_pad_scan.txt"));
+                      os.write(text.getBytes("UTF-8"));
+                      os.close();
+                  } catch (Throwable t) { }
+              }
+
+              static byte[] rd(FileChannel ch, long pos, int n) throws IOException {
+                  ByteBuffer b = ByteBuffer.allocate(n);
+                  while (b.hasRemaining()) {
+                      int r = ch.read(b, pos + b.position());
+                      if (r < 0) break;
+                  }
+                  return b.array();
+              }
+
+              static long le32(byte[] b, int o) {
+                  return (b[o] & 0xffL) | ((b[o + 1] & 0xffL) << 8) | ((b[o + 2] & 0xffL) << 16) | ((b[o + 3] & 0xffL) << 24);
+              }
+
+              static String hex(byte[] b) {
+                  StringBuilder s = new StringBuilder();
+                  for (byte x : b) s.append(String.format("%02x", x));
+                  return s.toString();
+              }
+
+              static byte[] readAll(File f) throws IOException {
+                  FileInputStream i = new FileInputStream(f);
+                  ByteArrayOutputStream o = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  int n;
+                  while ((n = i.read(buf)) > 0) o.write(buf, 0, n);
+                  i.close();
+                  return o.toByteArray();
+              }
+          }
+          PADEOF
+          cat > overlay/PadPresenter.java <<'PADEOF'
+          package org.ppsspp.ppsspp;
+
+          import android.app.Activity;
+          import android.app.Presentation;
+          import android.content.Context;
+          import android.graphics.*;
+          import android.graphics.drawable.ColorDrawable;
+          import android.hardware.display.DisplayManager;
+          import android.os.Bundle;
+          import android.os.SystemClock;
+          import android.view.*;
+          import java.lang.reflect.Method;
+          import java.util.Arrays;
+
+          /**
+           * Four-quadrant rhythm pad on the second screen. Taps go straight into PPSSPP's input
+           * (same process, no extra hop). The pad fades in when a drum rhythm is detected and
+           * fades out after a few quiet seconds, so it stays out of the way in menus and camp.
+           */
+          public class PadPresenter {
+              static Presentation pres;
+              static PadView view;
+              static Activity owner;
+
+              public static void show(Activity a) {
+                  if (pres != null && owner == a) return;
+                  hide();
+                  try {
+                      DisplayManager dm = (DisplayManager) a.getSystemService(Context.DISPLAY_SERVICE);
+                      Display mine = a.getWindowManager().getDefaultDisplay();
+                      Display target = null;
+                      for (Display d : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION))
+                          if (d.getDisplayId() != mine.getDisplayId()) { target = d; break; }
+                      if (target == null)
+                          for (Display d : dm.getDisplays())
+                              if (d.getDisplayId() != mine.getDisplayId()) { target = d; break; }
+                      if (target == null) return; // single-screen device: no pad
+                      IsoAssets.load(a.getApplicationContext());
+                      owner = a;
+                      pres = new Presentation(a, target) {
+                          @Override
+                          protected void onCreate(Bundle b) {
+                              super.onCreate(b);
+                              getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+                              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                              view = new PadView(getContext());
+                              setContentView(view);
+                          }
+                      };
+                      pres.show();
+                  } catch (Throwable t) {
+                      android.util.Log.w("PataPad", "pad not shown", t);
+                      pres = null;
+                  }
+              }
+
+              public static void hide() {
+                  if (pres != null) { try { pres.dismiss(); } catch (Throwable t) { } }
+                  pres = null; view = null; owner = null;
+              }
+
+              public static void onHardwareKey(KeyEvent e) {
+                  if (view == null || e.getAction() != KeyEvent.ACTION_DOWN || e.getRepeatCount() > 0) return;
+                  int q = PadView.indexFor(e.getKeyCode());
+                  
