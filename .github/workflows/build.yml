@@ -1,0 +1,58 @@
+name: Build Patapon Pad APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      ppsspp_ref:
+        description: PPSSPP tag or branch to build on
+        default: v1.17.1
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Get PPSSPP source
+        run: |
+          REF="${{ github.event.inputs.ppsspp_ref }}"
+          REF="${REF:-v1.17.1}"
+          git clone --branch "$REF" --depth 1 --recurse-submodules --shallow-submodules https://github.com/hrydgard/ppsspp.git ppsspp
+
+      - name: Apply Patapon Pad patch
+        run: python3 patch/apply_patch.py ppsspp overlay
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build APK
+        run: |
+          cd ppsspp
+          if [ -f android/gradlew ]; then cd android; fi
+          chmod +x gradlew
+          ./gradlew assembleNormalOptimized --stacktrace || ./gradlew assembleOptimized --stacktrace
+
+      - name: Align and sign APK
+        run: |
+          find ppsspp -name "*.apk"
+          APK=$(find ppsspp -name "*.apk" -path "*ptimized*" | head -n1)
+          if [ -z "$APK" ]; then APK=$(find ppsspp -name "*.apk" | head -n1); fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          keytool -genkeypair -keystore debug.jks -storepass android -keypass android -alias key \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=PataPad"
+          "$BT/zipalign" -f -p 4 "$APK" aligned.apk
+          "$BT/apksigner" sign --ks debug.jks --ks-pass pass:android --key-pass pass:android \
+            --out PataPad.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PataPad-apk
+          path: PataPad.apk
